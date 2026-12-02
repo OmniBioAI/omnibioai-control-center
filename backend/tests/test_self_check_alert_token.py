@@ -75,3 +75,39 @@ def test_open_issue_lookup_is_authenticated(name, monkeypatch):
             module._existing_open_issue("[marker]")
     header = get.call_args.kwargs["headers"]["Authorization"]
     assert require_permission("platform.manage_content")(authorization=header)["sub"]
+
+
+def test_cron_jobs_read_uses_only_manage_infra(monkeypatch):
+    """GET /cron/jobs (platform.manage_infra) got no token: 401 on every run since 2026-11-23."""
+    from unittest.mock import MagicMock, patch
+
+    monkeypatch.setenv("AUTH_SECRET_KEY", JWT_SECRET)
+    module = _load("check_cron_health")
+    resp = MagicMock()
+    resp.json.return_value = {"jobs": []}
+    with patch.object(module.requests, "get", return_value=resp) as get:
+        assert module._fetch_jobs() == []
+    assert get.call_args.args[0].endswith("/cron/jobs")
+    header = get.call_args.kwargs["headers"]["Authorization"]
+    payload = require_permission("platform.manage_infra")(authorization=header)
+    assert payload["permissions"] == ["platform.manage_infra"]          # nothing broader
+    with pytest.raises(HTTPException) as e:                              # and not the alert permission
+        require_permission("platform.manage_content")(authorization=header)
+    assert e.value.status_code == 403
+
+
+def test_no_self_check_calls_control_center_without_a_token():
+    """Every requests.* call to CONTROL_CENTER_URL in a check_*.py script passes headers=."""
+    import re
+
+    for path in sorted(SCRIPTS.glob("check_*.py")):
+        src = path.read_text()
+        for m in re.finditer(r"requests\.(get|post|put|delete|patch)\(", src):
+            i, depth = m.end(), 1
+            while depth:
+                depth += {"(": 1, ")": -1}.get(src[i], 0)
+                i += 1
+            call = src[m.start():i]
+            if "CONTROL_CENTER_URL" in call:
+                assert "headers=" in call, f"{path.name}: {call.splitlines()[0]}"
+

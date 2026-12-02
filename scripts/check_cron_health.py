@@ -89,15 +89,24 @@ def _load_jwt_secret() -> str:
 ALERT_PERMISSION = "platform.manage_content"
 
 
-def _admin_headers() -> dict:
-    secret = _load_jwt_secret()
-    token = jwt.encode({"sub": "cron-health-check", "type": "access", "permissions": [ALERT_PERMISSION],
-                        "exp": int(time.time()) + 300}, secret, algorithm="HS256")
+# GET /cron/jobs requires platform.manage_infra (routes_cron.py); it was called with no token, so
+# every run since 2026-11-23 crashed with 401 before assessing anything. Each request gets a token
+# with only the one permission its route checks.
+CRON_READ_PERMISSION = "platform.manage_infra"
+
+
+def _headers(permission: str) -> dict:
+    token = jwt.encode({"sub": "cron-health-check", "type": "access", "permissions": [permission],
+                        "exp": int(time.time()) + 300}, _load_jwt_secret(), algorithm="HS256")
     return {"Authorization": f"Bearer {token}"}
 
 
+def _admin_headers() -> dict:
+    return _headers(ALERT_PERMISSION)
+
+
 def _fetch_jobs() -> list[dict]:
-    resp = requests.get(f"{CONTROL_CENTER_URL}/cron/jobs", timeout=10)
+    resp = requests.get(f"{CONTROL_CENTER_URL}/cron/jobs", headers=_headers(CRON_READ_PERMISSION), timeout=10)
     resp.raise_for_status()
     return resp.json()["jobs"]
 
