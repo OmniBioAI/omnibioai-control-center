@@ -133,6 +133,13 @@ def _create_known_issue(title: str, description: str, severity: str) -> dict:
     return resp.json()
 
 
+def _resolve_known_issue(issue: dict, note: str) -> None:
+    resp = requests.put(f"{CONTROL_CENTER_URL}/known-issues/{issue['id']}",
+                        json={"status": "resolved", "description": f"{issue.get('description', '')}\n\n{note}"},
+                        headers=_admin_headers(), timeout=10)
+    resp.raise_for_status()
+
+
 def _diagnose(job: dict) -> str | None:
     """Returns a human-readable problem description, or None if healthy."""
     status = job.get("last_status")
@@ -163,12 +170,31 @@ def main() -> int:
     jobs = _fetch_jobs()
     problems_found = 0
 
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     for job in jobs:
         job_id = job["id"]
+        marker = f"[cron-health:{job_id}]"
+
+        # A job commented out in the crontab (paused=True) or not in it at all (paused=None) is
+        # not expected to run: not a failure. Close any issue left open from before (2026-12-02:
+        # six disabled jobs were filed as unhealthy because this check ignored `paused`).
+        if job.get("paused") is not False:
+            state = "paused (commented out in the crontab)" if job.get("paused") else "not scheduled in the crontab"
+            _log("INFO", f"{job_id}: {state}, not checked")
+            existing = _existing_open_issue(marker)
+            if existing:
+                _resolve_known_issue(existing, f"Auto-resolved by cron-health-check at {stamp}: the job is {state}.")
+                _log("INFO", f"{job_id}: resolved known-issue {existing['id']} (job {state})")
+            continue
+
         problem = _diagnose(job)
 
         if problem is None:
             _log("INFO", f"{job_id}: ok")
+            existing = _existing_open_issue(marker)
+            if existing:
+                _resolve_known_issue(existing, f"Auto-resolved by cron-health-check at {stamp}: the job is healthy again.")
+                _log("INFO", f"{job_id}: recovered, resolved known-issue {existing['id']}")
             continue
 
         problems_found += 1
@@ -182,7 +208,6 @@ def main() -> int:
         # "ERROR" is reserved for this script's own genuine crash, below.
         _log("ISSUE", f"{job_id}: {problem}")
 
-        marker = f"[cron-health:{job_id}]"
         if _existing_open_issue(marker):
             _log("INFO", f"{job_id}: already tracked by an open known-issue, not filing a duplicate")
             continue
